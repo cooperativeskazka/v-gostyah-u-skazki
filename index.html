@@ -257,6 +257,11 @@ html.viewing,html.viewing body{overflow:hidden;overscroll-behavior:none}
 .guests-call{padding-top:clamp(38px,6vw,100px)}
 @media(max-width:750px){.guests-text{font-size:clamp(17px,4.78vw,20px);line-height:1.59;width:86%}.guests-list li{margin:.42em 0}.guests-call{gap:24px}}
 
+/* Confine touch gestures to the map in mobile browsers and WebViews. */
+#viewer,.glass{overscroll-behavior:none}
+#viewer{touch-action:none}
+.glass{touch-action:none;-webkit-user-select:none;-webkit-touch-callout:none}
+
 </style>
 <noscript><style>.medal,.journey,.actions,.magnify{display:none!important} .sheet{cursor:default}.world{transform:none!important}.sheet{height:auto!important}</style></noscript></head><body id="top"><a class="skip" href="#main-content">К содержанию</a>
 <main id="main-content" tabindex="-1">
@@ -352,7 +357,7 @@ html.viewing,html.viewing body{overflow:hidden;overscroll-behavior:none}
    <button type="button" data-zoom="1" aria-label="Приблизить"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M4 12h16"/></svg></button>
    <button type="button" id="fit" aria-label="Показать всю карту"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5"/><rect x="7" y="9" width="10" height="6"/></svg><span>Вся карта</span></button>
   </div>
-  <small id="instructions">Двигайте карту пальцем или мышью. Масштаб меняется двумя пальцами, колёсиком или кнопками.</small>
+  <small id="instructions">Двигайте карту одним пальцем или мышью. Масштаб меняется двумя пальцами, двойным касанием, колёсиком или кнопками.</small>
  </footer>
 </dialog>
 <script>
@@ -443,6 +448,20 @@ document.querySelectorAll("[data-layer]").forEach(node=>{node.src=document.getEl
   let opener=null,anchor=null,owned=false,animTimer;
   const pointers=new Map();
   let previous=null,tap=null;
+  const touchIds=new Set();
+  const nativeTouch=('ontouchstart' in window && typeof TouchEvent==='function');
+  let touchPrevious=null,touchTap=null,lastTouchTap=null;
+  function clearTouches(){touchIds.clear();touchPrevious=touchTap=lastTouchTap=null}
+  function stopFlight(){
+    if(!camera.classList.contains('animating'))return;
+    const transform=getComputedStyle(camera).transform;
+    const Matrix=window.DOMMatrixReadOnly||window.WebKitCSSMatrix;
+    if(Matrix&&transform&&transform!=='none'){
+      try{const m=new Matrix(transform);if(m.a>0){z=m.a;X=m.e;Y=m.f}}catch{}
+    }
+    clearTimeout(animTimer);
+    camera.classList.remove('animating');render();
+  }
   function render(fly=false){
     z=clamp(z,1,maxZ);
     const w=bw*z,h=bh*z;
@@ -498,8 +517,6 @@ document.querySelectorAll("[data-layer]").forEach(node=>{node.src=document.getEl
       const size=target[2]?Math.min(W,H)*1536/(bw*target[2]*1.15):Math.max(2,Math.min(4,1.48*H/bh));
       camera.getBoundingClientRect();
       position(target[0],target[1],size,true);
-    }else if(H>bh*1.5){
-      position(.5,.5,H/bh,false);
     }
     if(moving && glass.animate){
       glass.animate([{clipPath:'circle(6% at 50% 45%)'},{clipPath:'circle(82% at 50% 45%)'}],{duration:480,easing:'cubic-bezier(.22,.79,.24,1)'});
@@ -507,7 +524,7 @@ document.querySelectorAll("[data-layer]").forEach(node=>{node.src=document.getEl
   }
   function hide(goBack=true){
     if(!viewer.open)return;
-    pointers.clear();tap=previous=null;glass.classList.remove('dragging');
+    pointers.clear();tap=previous=null;clearTouches();glass.classList.remove('dragging');
     html.classList.remove('viewing');viewer.close();
     if(opener?.isConnected)opener.focus({preventScroll:true});
     if(anchor)window.scrollTo(anchor.x,anchor.y);
@@ -540,9 +557,9 @@ document.querySelectorAll("[data-layer]").forEach(node=>{node.src=document.getEl
     return !a?null:!b?{...a,d:0}:{x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.max(1,Math.hypot(b.x-a.x,b.y-a.y))};
   }
   glass.addEventListener('pointerdown',e=>{
-    if(e.button!==0||pointers.size>=2)return;
+    if((nativeTouch&&e.pointerType==='touch')||e.button!==0||pointers.size>=2)return;
     e.preventDefault();
-    camera.classList.remove('animating');
+    stopFlight();
     glass.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId,xy(e));
     previous=pair();
@@ -571,6 +588,58 @@ document.querySelectorAll("[data-layer]").forEach(node=>{node.src=document.getEl
     tap=null;
   }
   ['pointercancel','pointerup','lostpointercapture'].forEach(k=>glass.addEventListener(k,release));
+  // On iOS/WebKit work from the complete touch snapshot, not separate pointer moves.
+  // A second finger can join or leave without resetting the map or changing its scale.
+  function touchPair(e){
+    const pts=Array.from(e.touches).filter(t=>touchIds.has(t.identifier)).slice(0,2).map(xy);
+    const [a,b]=pts;
+    return !a?null:!b?{...a,d:0,count:1}:{x:(a.x+b.x)/2,y:(a.y+b.y)/2,d:Math.max(1,Math.hypot(b.x-a.x,b.y-a.y)),count:2};
+  }
+  function suppress(e){if(e.cancelable)e.preventDefault()}
+  if(nativeTouch){
+    glass.addEventListener('touchstart',e=>{
+      suppress(e);stopFlight();
+      const had=touchIds.size;
+      for(const t of e.changedTouches)touchIds.add(t.identifier);
+      touchPrevious=touchPair(e);
+      if(!touchPrevious)return;
+      if(!had&&touchPrevious.count===1)touchTap={...touchPrevious,t:e.timeStamp};
+      else{touchTap=null;lastTouchTap=null}
+      glass.classList.add('dragging');
+    },{passive:false});
+    glass.addEventListener('touchmove',e=>{
+      suppress(e);
+      const p=touchPair(e);
+      if(!p||!touchPrevious){touchPrevious=p;return}
+      if(touchTap&&Math.hypot(p.x-touchTap.x,p.y-touchTap.y)>8){touchTap=null;lastTouchTap=null}
+      if(p.count!==touchPrevious.count){touchPrevious=p;touchTap=null;lastTouchTap=null;return}
+      const next=touchPrevious.d&&p.d?clamp(z*p.d/touchPrevious.d,1,maxZ):z;
+      X=p.x-(touchPrevious.x-X)*next/z;Y=p.y-(touchPrevious.y-Y)*next/z;z=next;
+      touchPrevious=p;render();
+    },{passive:false});
+    function touchFinish(e,canceled=false){
+      suppress(e);
+      for(const t of e.changedTouches)touchIds.delete(t.identifier);
+      const p=touchPair(e);
+      if(!p){
+        glass.classList.remove('dragging');
+        if(!canceled&&touchTap&&e.timeStamp-touchTap.t<350){
+          const t=e.changedTouches[0],pos=t?xy(t):touchTap;
+          if(lastTouchTap&&e.timeStamp-lastTouchTap.t<350&&Math.hypot(pos.x-lastTouchTap.x,pos.y-lastTouchTap.y)<30){
+            if(z>=maxZ-.01)center();
+            else position(clamp((pos.x-X)/(bw*z)),clamp((pos.y-Y)/(bh*z)),z*2,true);
+            lastTouchTap=null;
+          }else lastTouchTap={...pos,t:e.timeStamp};
+        }else lastTouchTap=null;
+      }else{lastTouchTap=null;glass.classList.add('dragging')}
+      touchTap=null;touchPrevious=p;
+    }
+    glass.addEventListener('touchend',e=>touchFinish(e),{passive:false});
+    glass.addEventListener('touchcancel',e=>touchFinish(e,true),{passive:false});
+    // Safari may also raise proprietary gesture events while pinching.
+    for(const type of ['gesturestart','gesturechange','gestureend'])
+      glass.addEventListener(type,suppress,{passive:false});
+  }
   glass.addEventListener('wheel',e=>{
     e.preventDefault();
     const p=xy(e), dy=e.deltaY*(e.deltaMode===1?16:1);
